@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreAudio
 
 /// Captures the mic as 16 kHz mono floats. AVAudioEngine work stays on its own
 /// queue: blocking the main thread here breaks double-tap timing.
@@ -16,6 +17,11 @@ final class Recorder {
         queue.async { [self] in
             lock.lock(); samples.removeAll(keepingCapacity: true); lock.unlock()
             let input = engine.inputNode
+            if let unit = input.audioUnit, var device = Microphone.pick() {
+                AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                     &device, UInt32(MemoryLayout<AudioDeviceID>.size))
+                log("Mic: \(Microphone.label(device))")
+            }
             let format = input.outputFormat(forBus: 0)
             converter = AVAudioConverter(from: format, to: target)
             input.removeTap(onBus: 0)
@@ -61,5 +67,78 @@ final class Recorder {
         let rms = sqrt(chunk.reduce(0) { $0 + $1 * $1 } / Float(chunk.count))
         lock.lock(); samples.append(contentsOf: chunk); lock.unlock()
         onLevel?(rms)
+    }
+}
+
+/// Chooses the mic to record from. Recording from a Bluetooth headset's mic (Sonos Ace, AirPods)
+/// switches the headset into call mode, which drops its playback to muffled 16 kHz mono, and the
+/// iPhone's Continuity mic is not a desk mic. So those are skipped in favour of a Studio Display mic.
+enum Microphone {
+    static func pick() -> AudioDeviceID? {
+        let inputs = devices.filter { channels($0) > 0 && !avoid($0) }
+        let current = defaultInput
+        if inputs.contains(current) { return current }
+        return inputs.first { uid($0).contains(":Studio Display:") } ?? inputs.first
+    }
+
+    private static func avoid(_ id: AudioDeviceID) -> Bool {
+        transport(id) == kAudioDeviceTransportTypeBluetooth
+            || transport(id) == kAudioDeviceTransportTypeBluetoothLE
+            || transport(id) == kAudioDeviceTransportTypeContinuityCaptureWired
+            || transport(id) == kAudioDeviceTransportTypeContinuityCaptureWireless
+            || name(id).contains("iPhone")
+            || name(id).contains("Teams")
+    }
+
+    private static let system = AudioObjectID(kAudioObjectSystemObject)
+
+    private static func address(_ selector: AudioObjectPropertySelector,
+                                _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+    }
+
+    private static var devices: [AudioDeviceID] {
+        var a = address(kAudioHardwarePropertyDevices)
+        var size: UInt32 = 0
+        AudioObjectGetPropertyDataSize(system, &a, 0, nil, &size)
+        var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
+        AudioObjectGetPropertyData(system, &a, 0, nil, &size, &ids)
+        return ids.sorted { uid($0) < uid($1) }
+    }
+
+    private static var defaultInput: AudioDeviceID {
+        var a = address(kAudioHardwarePropertyDefaultInputDevice)
+        var id = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        AudioObjectGetPropertyData(system, &a, 0, nil, &size, &id)
+        return id
+    }
+
+    private static func transport(_ id: AudioDeviceID) -> UInt32 {
+        var a = address(kAudioDevicePropertyTransportType)
+        var value: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        AudioObjectGetPropertyData(id, &a, 0, nil, &size, &value)
+        return value
+    }
+
+    private static func channels(_ id: AudioDeviceID) -> Int {
+        var a = address(kAudioDevicePropertyStreams, kAudioDevicePropertyScopeInput)
+        var size: UInt32 = 0
+        AudioObjectGetPropertyDataSize(id, &a, 0, nil, &size)
+        return Int(size)
+    }
+
+    static func label(_ id: AudioDeviceID) -> String { name(id) }
+
+    private static func name(_ id: AudioDeviceID) -> String { string(id, kAudioObjectPropertyName) }
+    private static func uid(_ id: AudioDeviceID) -> String { string(id, kAudioDevicePropertyDeviceUID) }
+
+    private static func string(_ id: AudioDeviceID, _ selector: AudioObjectPropertySelector) -> String {
+        var a = address(selector)
+        var value: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(id, &a, 0, nil, &size, &value) == noErr, let value else { return "" }
+        return value.takeRetainedValue() as String
     }
 }

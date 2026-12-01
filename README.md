@@ -35,7 +35,9 @@ Without a key or internet, Apple's on-device model does the cleanup instead.
 and let go. It posts the distributed notifications `com.ravibandaru.dictate.remote.down`, `.hold` and `.up`. On `down`,
 Dictate connects to remote's `remote-mic` helper at `/var/run/com.ravibandaru.remote-mic.sock`, which streams the
 remote's own microphone as Opus frames (a 2-byte big-endian length, then the frame). If the helper isn't running,
-Dictate records from the Mac's microphone instead.
+Dictate records from the Mac's microphone instead. It skips Bluetooth headset mics (recording from one drops the
+headset to muffled call-quality playback), the iPhone's Continuity mic and the Teams virtual mic, and uses a Studio
+Display mic when the default input is one of those.
 
 ## Contact
 
