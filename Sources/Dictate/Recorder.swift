@@ -16,16 +16,23 @@ final class Recorder {
     func start() {
         queue.async { [self] in
             lock.lock(); samples.removeAll(keepingCapacity: true); lock.unlock()
+            let device = Microphone.pick()
+            // With no mic at all (a Mac mini without a display mic), tapping the input kills the app.
+            guard device != nil || Microphone.hasDefaultInput else {
+                log("No mic to record from")
+                return
+            }
             let input = engine.inputNode
-            if let unit = input.audioUnit, var device = Microphone.pick() {
+            if let unit = input.audioUnit, var device {
                 AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
                                      &device, UInt32(MemoryLayout<AudioDeviceID>.size))
                 log("Mic: \(Microphone.label(device))")
             }
-            let format = input.outputFormat(forBus: 0)
-            converter = AVAudioConverter(from: format, to: target)
+            converter = nil
             input.removeTap(onBus: 0)
-            input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+            // nil taps whatever format the mic has right now. A format read a moment earlier
+            // can already be stale (a Bluetooth mic dropping to 16 kHz), and a mismatch kills the app.
+            input.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
                 self?.append(buffer)
             }
             do {
@@ -47,6 +54,9 @@ final class Recorder {
     }
 
     private func append(_ buffer: AVAudioPCMBuffer) {
+        if converter?.inputFormat != buffer.format {
+            converter = AVAudioConverter(from: buffer.format, to: target)
+        }
         guard let converter else { return }
         let ratio = target.sampleRate / buffer.format.sampleRate
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 16
@@ -105,6 +115,8 @@ enum Microphone {
         AudioObjectGetPropertyData(system, &a, 0, nil, &size, &ids)
         return ids.sorted { uid($0) < uid($1) }
     }
+
+    static var hasDefaultInput: Bool { defaultInput != kAudioObjectUnknown }
 
     private static var defaultInput: AudioDeviceID {
         var a = address(kAudioHardwarePropertyDefaultInputDevice)

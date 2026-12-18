@@ -11,7 +11,9 @@ cp "$(swift build -c release --show-bin-path)/Dictate" "$APP/Contents/MacOS/"
 cp Resources/Info.plist "$APP/Contents/"
 cp Resources/Dictate.icns "$APP/Contents/Resources/"
 # Same certificate every build, so Accessibility and Microphone permissions survive.
-IDENTITY=$(security find-identity -v -p codesigning | grep -m1 -o '"Apple Development: [^"]*"' | tr -d '"')
+# Apple Development if present, else the self-signed "Local Code Signing" cert in the login keychain.
+IDENTITY=$(security find-identity -v -p codesigning | grep -m1 -o '"Apple Development: [^"]*"' | tr -d '"' || true)
+[[ -n $IDENTITY ]] || IDENTITY="Local Code Signing"
 codesign --force --sign "$IDENTITY" "$APP"
 
 rm -rf /Applications/Dictate.app
