@@ -6,7 +6,9 @@ import CoreAudio
 final class Recorder {
     var onLevel: ((Float) -> Void)?
 
-    private let engine = AVAudioEngine()
+    /// A fresh engine per recording, released when it stops. An engine left alive keeps an input
+    /// that follows the default mic, so it grabbed the Sonos Ace when it connected and dropped it into call mode.
+    private var engine: AVAudioEngine?
     private let queue = DispatchQueue(label: "dictate.audio")
     private let lock = NSLock()
     private let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false)!
@@ -16,28 +18,30 @@ final class Recorder {
     func start() {
         queue.async { [self] in
             lock.lock(); samples.removeAll(keepingCapacity: true); lock.unlock()
-            let device = Microphone.pick()
-            // With no mic at all (a Mac mini without a display mic), tapping the input kills the app.
-            guard device != nil || Microphone.hasDefaultInput else {
+            // Never fall back to the default input: with no desk mic that is the Sonos Ace.
+            guard var device = Microphone.pick() else {
                 log("No mic to record from")
                 return
             }
+            let engine = AVAudioEngine()
             let input = engine.inputNode
-            if let unit = input.audioUnit, var device {
-                AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
-                                     &device, UInt32(MemoryLayout<AudioDeviceID>.size))
-                log("Mic: \(Microphone.label(device))")
+            guard let unit = input.audioUnit,
+                  AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                       &device, UInt32(MemoryLayout<AudioDeviceID>.size)) == noErr else {
+                log("Couldn't open mic: \(Microphone.label(device))")
+                return
             }
+            log("Mic: \(Microphone.label(device))")
             converter = nil
-            input.removeTap(onBus: 0)
             // nil taps whatever format the mic has right now. A format read a moment earlier
-            // can already be stale (a Bluetooth mic dropping to 16 kHz), and a mismatch kills the app.
+            // can already be stale, and a mismatch kills the app.
             input.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
                 self?.append(buffer)
             }
             do {
                 engine.prepare()
                 try engine.start()
+                self.engine = engine
             } catch {
                 log("Audio engine failed: \(error.localizedDescription)")
             }
@@ -46,8 +50,11 @@ final class Recorder {
 
     func stop(completion: @escaping ([Float]) -> Void) {
         queue.async { [self] in
-            engine.inputNode.removeTap(onBus: 0)
-            engine.stop()
+            if let engine {
+                engine.inputNode.removeTap(onBus: 0)
+                engine.stop()
+                self.engine = nil
+            }
             lock.lock(); let out = samples; lock.unlock()
             completion(out)
         }
@@ -80,9 +87,10 @@ final class Recorder {
     }
 }
 
-/// Chooses the mic to record from. Recording from a Bluetooth headset's mic (Sonos Ace, AirPods)
-/// switches the headset into call mode, which drops its playback to muffled 16 kHz mono, and the
-/// iPhone's Continuity mic is not a desk mic. So those are skipped in favour of a Studio Display mic.
+/// Chooses the mic to record from, or nil when there's no usable one. Bluetooth headset mics
+/// (Sonos Ace, AirPods) are never used: recording from one switches the headset into call mode,
+/// which drops its playback to muffled 16 kHz mono. The iPhone's Continuity mic is not a desk mic,
+/// and CoreAudio's default-device aggregates can wrap the headset mic, so those are skipped too.
 enum Microphone {
     static func pick() -> AudioDeviceID? {
         let inputs = devices.filter { channels($0) > 0 && !avoid($0) }
@@ -98,6 +106,7 @@ enum Microphone {
             || transport(id) == kAudioDeviceTransportTypeContinuityCaptureWireless
             || name(id).contains("iPhone")
             || name(id).contains("Teams")
+            || uid(id).hasPrefix("CADefaultDeviceAggregate")
     }
 
     private static let system = AudioObjectID(kAudioObjectSystemObject)
@@ -115,8 +124,6 @@ enum Microphone {
         AudioObjectGetPropertyData(system, &a, 0, nil, &size, &ids)
         return ids.sorted { uid($0) < uid($1) }
     }
-
-    static var hasDefaultInput: Bool { defaultInput != kAudioObjectUnknown }
 
     private static var defaultInput: AudioDeviceID {
         var a = address(kAudioHardwarePropertyDefaultInputDevice)
