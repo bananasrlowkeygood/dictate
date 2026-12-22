@@ -27,7 +27,7 @@ final class HUD {
     private static let quietScale: CGFloat = 0.55
     private static let quietOpacity: Float = 0.65
 
-    private let panel: NSPanel
+    private var panel: NSPanel
     private let field = CALayer()
     private var lights: [CAGradientLayer] = []
     private var level: CGFloat = 0
@@ -35,19 +35,7 @@ final class HUD {
     private var generation = 0   // bumps on every show/hide so a finished fade-out can't hide a newer show
 
     init() {
-        panel = NSPanel(
-            contentRect: NSRect(origin: .zero, size: Self.size),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.level = .statusBar
-        panel.ignoresMouseEvents = true
-        panel.animationBehavior = .none
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        panel = Self.makePanel()
 
         let bounds = NSRect(origin: .zero, size: Self.size)
         let container = NSView(frame: bounds)
@@ -92,6 +80,24 @@ final class HUD {
         lightView.layer?.addSublayer(edge)
 
         panel.contentView = container
+    }
+
+    private static func makePanel() -> NSPanel {
+        let panel = NSPanel(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.level = .statusBar
+        panel.ignoresMouseEvents = true
+        panel.animationBehavior = .none
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        panel.isReleasedWhenClosed = false
+        return panel
     }
 
     func showListening() {
@@ -177,6 +183,7 @@ final class HUD {
         guard let screen = NSScreen.main else { return }
         let area = screen.visibleFrame
         panel.setFrameOrigin(NSPoint(x: area.midX - Self.size.width / 2, y: area.minY + 14))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in self?.replaceIfNotDrawn() }
         if visible && panel.isVisible && panel.alphaValue > 0 {
             panel.animator().alphaValue = 1
             return
@@ -198,6 +205,27 @@ final class HUD {
         pop.mass = 0.8
         pop.duration = pop.settlingDuration
         field.add(pop, forKey: "pop")
+    }
+
+    /// Sometimes macOS stops drawing the panel even though AppKit reports it visible, and it stays that way until
+    /// the app restarts. A new panel with the same content shows fine, so swap one in.
+    private func replaceIfNotDrawn() {
+        guard visible, !Self.isDrawn(panel) else { return }
+        log("macOS isn't drawing the pill; replacing its window")
+        let old = panel
+        let content = old.contentView
+        old.contentView = nil
+        panel = Self.makePanel()
+        panel.setFrameOrigin(old.frame.origin)
+        panel.contentView = content
+        panel.orderFrontRegardless()
+        old.close()
+    }
+
+    /// Asks the window server, since `isVisible` is true even when nothing is on screen.
+    private static func isDrawn(_ panel: NSPanel) -> Bool {
+        let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(panel.windowNumber)) as? [[String: Any]]
+        return info?.first?[kCGWindowIsOnscreen as String] as? Bool ?? false
     }
 
     /// Changes how fast everything inside the pill moves without making the orbs jump.
